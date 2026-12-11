@@ -69,13 +69,19 @@ const state = {
   camera: null,
   robot: null,
   robotModules: {},
+  robotPickables: [],
+  handCursors: null,
+  robotHomeCenter: new THREE.Vector3(0, 0.55, 0),
+  defaultCameraRadius: 13.6,
   cameraYaw: 0,
   cameraPitch: 0.04,
-  cameraRadius: 12.4,
-  cameraFocus: new THREE.Vector3(0, 0.15, 0),
-  cameraFocusTarget: new THREE.Vector3(0, 0.15, 0),
-  cameraRadiusTarget: 12.4,
+  cameraRadius: 13.6,
+  cameraFocus: new THREE.Vector3(0, 0.55, 0),
+  cameraFocusTarget: new THREE.Vector3(0, 0.55, 0),
+  cameraRadiusTarget: 13.6,
   pointerDown: false,
+  panningScene: false,
+  cameraFollowRobot: true,
   pointerX: 0,
   pointerY: 0,
   animationStarted: false,
@@ -85,6 +91,7 @@ const state = {
   frameCount: 0,
   lastFpsUpdate: performance.now(),
   smoothedLandmarks: {},
+  smoothedHands: {},
   lastPose: null,
   activity: "AWAITING SUBJECT",
   activitySince: 0,
@@ -253,8 +260,7 @@ function updateHandUi(right, left) {
   const activeCount = Number(Boolean(right)) + Number(Boolean(left));
   ui.gestureName.textContent = activeCount === 2 ? "TWO HANDS" : activeCount === 1 ? `${right ? "RIGHT" : "LEFT"} HAND` : "WAITING";
   ui.handStatus.textContent = activeCount ? `${activeCount} HAND${activeCount > 1 ? "S" : ""} DETECTED` : "NOT DETECTED";
-  ui.handIcon.textContent = activeCount ? "◉" : "○";
-  ui.handIcon.closest(".tracking-state").classList.toggle("active", Boolean(activeCount));
+  setTrackingIndicator(Boolean(activeCount));
   ui.confidence.textContent = activeCount ? `${activeCount}/2` : "—";
   ui.confidenceBar.style.width = `${activeCount * 50}%`;
   if (right || left) {
@@ -263,9 +269,24 @@ function updateHandUi(right, left) {
   } else ui.coordinates.textContent = "X --.--  Y --.--";
 }
 
+function setTrackingIndicator(active) {
+  if (!ui.handIcon) return;
+  ui.handIcon.textContent = active ? "◉" : "○";
+  ui.handIcon.closest(".tracking-state")?.classList.toggle("active", active);
+}
+
 function setModuleExploded(key, exploded) {
   const module = state.robotModules[key];
   if (module) module.userData.targetExplode = exploded ? 1 : 0;
+}
+
+function recenterRobotView() {
+  if (!state.robot) return;
+  state.cameraYaw = 0;
+  state.cameraPitch = 0.04;
+  state.cameraFollowRobot = true;
+  state.cameraFocusTarget.copy(state.robot.position).add(state.robotHomeCenter);
+  state.cameraRadiusTarget = state.defaultCameraRadius;
 }
 
 function resetRobot() {
@@ -281,8 +302,7 @@ function resetRobot() {
   state.heldModule = null;
   state.selectedModule = null;
   state.robotSelection = null;
-  state.cameraFocusTarget.set(0, 0.15, 0);
-  state.cameraRadiusTarget = 12.4;
+  recenterRobotView();
   ui.objectHud.classList.remove("visible");
   ui.sceneTag.textContent = "INTERACTION IDLE";
 }
@@ -299,6 +319,7 @@ function selectModule(key, explode = true) {
   if (state.selectedModule && state.selectedModule !== key && !state.allExploded) setModuleExploded(state.selectedModule, false);
   state.selectedModule = key;
   state.robotSelection = key;
+  state.cameraFollowRobot = false;
   if (explode) setModuleExploded(key, true);
   module.getWorldPosition(state.cameraFocusTarget);
   state.cameraRadiusTarget = Math.max(4.6, Math.min(8.4, module.userData.focusRadius || 6.6));
@@ -339,6 +360,7 @@ function beginGrab(key, hand, source = "RIGHT HAND") {
   const module = state.robotModules[key];
   if (!module || state.heldModule) return;
   state.heldModule = key;
+  state.cameraFollowRobot = false;
   state.selectedModule = key;
   state.robotSelection = key;
   module.userData.manualActive = true;
@@ -475,8 +497,7 @@ function updateMotionUi(pose) {
   const detected = Boolean(pose);
   ui.gestureName.textContent = detected ? "PERSON DETECTED" : "WAITING";
   ui.handStatus.textContent = detected ? "BODY DETECTED" : "NOT DETECTED";
-  ui.handIcon.textContent = detected ? "◉" : "○";
-  ui.handIcon.closest(".tracking-state").classList.toggle("active", detected);
+  setTrackingIndicator(detected);
   ui.confidence.textContent = detected ? "LIVE" : "—";
   ui.confidenceBar.style.width = detected ? "100%" : "0%";
   ui.gestureCardName.textContent = detected ? "MIRRORING MOTION" : "AWAITING SUBJECT";
@@ -866,6 +887,23 @@ function initializeThree() {
   state.renderer = renderer;
   state.robot = robot;
   state.robotModules = robot.userData.modules;
+  state.robotPickables = robot.userData.pickables;
+  state.handCursors = { right: createHandCursor(0x62f0df), left: createHandCursor(0x8be8ff) };
+
+  // Frame the actual model bounds instead of aiming at its hip. This keeps the
+  // complete humanoid centered even after a layout resize.
+  const bounds = new THREE.Box3().setFromObject(robot);
+  const frameSize = bounds.getSize(new THREE.Vector3());
+  state.robotHomeCenter.copy(bounds.getCenter(new THREE.Vector3())).sub(robot.position);
+  const verticalFov = THREE.MathUtils.degToRad(camera.fov);
+  const horizontalFov = 2 * Math.atan(Math.tan(verticalFov / 2) * camera.aspect);
+  const fittedDistance = Math.max(
+    frameSize.y / (2 * Math.tan(verticalFov / 2)),
+    frameSize.x / (2 * Math.tan(horizontalFov / 2)),
+  ) * 1.14;
+  state.defaultCameraRadius = Math.max(13.6, fittedDistance);
+  state.cameraRadius = state.defaultCameraRadius;
+  recenterRobotView();
 
   resizeThree();
   ui.sceneLoading.hidden = true;
@@ -948,6 +986,9 @@ function animate() {
   if (ui.timelineProgress && state.recording && state.recordingStartedAt) {
     const elapsed = now - state.recordingStartedAt;
     ui.timelineProgress.style.width = `${Math.min(100, (elapsed / 600000) * 100)}%`;
+  }
+  if (state.cameraFollowRobot && state.robot) {
+    state.cameraFocusTarget.copy(state.robot.position).add(state.robotHomeCenter);
   }
   state.cameraFocus.lerp(state.cameraFocusTarget, 0.08);
   state.cameraRadius += (state.cameraRadiusTarget - state.cameraRadius) * 0.075;
@@ -1126,8 +1167,7 @@ function stopCamera() {
   ui.cameraTag.textContent = "CAMERA OFF";
   ui.cameraState.textContent = "CAMERA OFF";
   ui.handStatus.textContent = "BODY NOT DETECTED";
-  ui.handIcon.textContent = "○";
-  ui.handIcon.closest(".tracking-state").classList.remove("active");
+  setTrackingIndicator(false);
   ui.trackingStatus.textContent = "OFFLINE";
   ui.footerStatus.textContent = "CAMERA OFF";
   ui.gestureName.textContent = "WAITING";
@@ -1154,18 +1194,34 @@ ui.calibrateButton.addEventListener("click", advanceCalibration);
 ui.replayButton.addEventListener("click", replayMotion);
 
 sceneViewport.addEventListener("pointerdown", (event) => {
-  state.pointerDown = true; state.pointerX = event.clientX; state.pointerY = event.clientY;
+  state.pointerDown = true;
+  state.panningScene = event.shiftKey || event.button === 1 || event.button === 2;
+  state.pointerX = event.clientX; state.pointerY = event.clientY;
   sceneViewport.setPointerCapture?.(event.pointerId);
 });
 sceneViewport.addEventListener("pointermove", (event) => {
   if (!state.pointerDown) return;
   const dx = event.clientX - state.pointerX; const dy = event.clientY - state.pointerY;
-  state.cameraYaw -= dx * .009; state.cameraPitch += dy * .006;
+  if (state.panningScene && state.camera) {
+    const panScale = state.cameraRadius * 0.0015;
+    const direction = state.camera.getWorldDirection(new THREE.Vector3());
+    const right = new THREE.Vector3().crossVectors(direction, state.camera.up).normalize();
+    state.cameraFocusTarget.addScaledVector(right, -dx * panScale);
+    state.cameraFocusTarget.addScaledVector(state.camera.up, dy * panScale);
+    state.cameraFollowRobot = false;
+  } else {
+    state.cameraYaw -= dx * .009;
+    state.cameraPitch += dy * .006;
+  }
   state.pointerX = event.clientX; state.pointerY = event.clientY;
 });
 sceneViewport.addEventListener("pointerup", (event) => {
   state.pointerDown = false;
+  state.panningScene = false;
 });
+sceneViewport.addEventListener("pointercancel", () => { state.pointerDown = false; state.panningScene = false; });
+sceneViewport.addEventListener("contextmenu", (event) => event.preventDefault());
+sceneViewport.addEventListener("dblclick", recenterRobotView);
 sceneViewport.addEventListener("wheel", (event) => {
   event.preventDefault();
   state.cameraRadiusTarget = THREE.MathUtils.clamp(state.cameraRadiusTarget + event.deltaY * .009, 4.3, 15);
@@ -1204,7 +1260,10 @@ function setCameraView(view) {
     top: [0, 1.05, 12.4],
   };
   const [yaw,pitch,radius] = presets[view] || presets.front;
-  state.cameraYaw=yaw; state.cameraPitch=pitch; state.cameraRadiusTarget=radius;
+  state.cameraYaw=yaw; state.cameraPitch=pitch;
+  state.cameraRadiusTarget = view === "top" ? Math.max(radius, state.defaultCameraRadius) : state.defaultCameraRadius;
+  state.cameraFollowRobot = true;
+  if (state.robot) state.cameraFocusTarget.copy(state.robot.position).add(state.robotHomeCenter);
 }
 document.querySelectorAll(".view-btn[data-view]").forEach(btn => btn.addEventListener("click",()=>setCameraView(btn.dataset.view)));
 resetViewButton?.addEventListener("click",()=>setCameraView("front"));
